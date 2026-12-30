@@ -448,6 +448,7 @@ async function main() {
         waitingEcho: g.waitingEcho, searching: g.searching,
         journeys: g.journeys?.length ?? null,
         firstJourneyId: g.journeys?.[0]?.id ?? null,
+        firstJourneyName: g.journeys?.[0]?.echo?.name ?? null,
         echo: g.echo ? `${g.echo.name}·${g.echo.city}` : null,
         meterVia: g.meter?.via ?? null, meterTotal: g.meter?.total ?? null,
         region: g.region ?? null, recallEcho: (g.recall ?? []).filter((t) => t.who === "echo").length,
@@ -631,7 +632,15 @@ async function main() {
     // - freshNavigation: a true first document load (origin storage cleared,
     //   via about:blank, then navigate — NO reload).
     // - persistedStateReload: seeded journey + reload.
-    const journeys0 = async () => (await snapshot()).journeys;
+    // startNew preserves journeys. Observe fresh orbit state, including two resets in the same frame.
+    const watchTitle = () => page.evaluate(() => {
+      let commits = 0;
+      const off = window.__echoGame.subscribe((next, prev) => {
+        if (next.phase === "orbit" && next.tokens !== prev.tokens && next.exchange !== prev.exchange) commits++;
+      });
+      window.__finishTitleWatch = () => { off(); return commits; };
+    });
+    const titleCommits = () => page.evaluate(() => window.__finishTitleWatch());
     let doubleCommit = 0;
     {
       let ok = true;
@@ -643,11 +652,11 @@ async function main() {
           await page.goto("about:blank");
           await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
           const readyMs = await waitReady("title");
-          const before = await journeys0();
+          await watchTitle();
           const s = await pullTitle();
           const stable = (await snapshot()).phase;
           if (s.phase !== "orbit" || stable !== "orbit") ok = false;
-          if ((await journeys0()) !== before) doubleCommit += 1;
+          if ((await titleCommits()) !== 1) doubleCommit += 1;
           step(`fresh-nav-${i}`, s.phase === "orbit" && stable === "orbit", Date.now() - t0, `readyMs=${readyMs} phase=${s.phase}`);
         } catch (e) { ok = false; step(`fresh-nav-${i}`, false, Date.now() - t0, e.message); }
       }
@@ -660,11 +669,11 @@ async function main() {
         const t0 = Date.now();
         try {
           const readyMs = await resetToTitleDoc(true);
-          const before = await journeys0();
+          await watchTitle();
           const s = await pullTitle();
           const stable = (await snapshot()).phase;
           if (s.phase !== "orbit" || stable !== "orbit") ok = false;
-          if ((await journeys0()) !== before) doubleCommit += 1;
+          if ((await titleCommits()) !== 1) doubleCommit += 1;
           step(`persisted-reload-${i}`, s.phase === "orbit" && stable === "orbit", Date.now() - t0, `readyMs=${readyMs} phase=${s.phase}`);
         } catch (e) { ok = false; step(`persisted-reload-${i}`, false, Date.now() - t0, e.message); }
       }
@@ -679,8 +688,10 @@ async function main() {
         try {
           await resetToTitleDoc(true);
           await page.evaluate(() => document.querySelector('[data-pull="title"]')?.focus());
+          await watchTitle();
           await page.keyboard.press(key);
           await waitState(`keyboard ${key} → orbit`, async () => (await snapshot()).phase === "orbit", 12000);
+          if ((await titleCommits()) !== 1) doubleCommit += 1;
           step(`${bucket}-${i}`, true, Date.now() - t0, `phase=orbit`);
         } catch (e) { ok = false; step(`${bucket}-${i}`, false, Date.now() - t0, e.message); }
       }
@@ -911,7 +922,12 @@ async function main() {
     const arch = await snapshot();
     if ((arch.journeys ?? 0) < 1) throw new Error("journey missing in archive");
     const journeyId = arch.firstJourneyId;
-    const archiveBody = await page.locator('[data-phase="archive"]').innerText().catch(() => "");
+    const wall = page.locator('[data-phase="archive"] [data-cabinet="wall"] canvas');
+    const archiveLetter = page.locator('[data-phase="archive"] [data-cabinet="letter"]');
+    await wall.waitFor({ state: "visible", timeout: 8000 });
+    await archiveLetter.waitFor({ state: "visible", timeout: 8000 });
+    const journeyVisibleInArchive = Boolean(arch.firstJourneyName && (await archiveLetter.innerText()).includes(arch.firstJourneyName));
+    if (!journeyVisibleInArchive) throw new Error("filed journey not visible in archive");
     step("j-return-archive", true, Date.now() - tR, `journeys=${arch.journeys}`);
 
     // Persistence: journeys live in paper-echo-v1 (the in-flight snapshot is
@@ -930,7 +946,7 @@ async function main() {
     const stored = await page.evaluate((id) =>
       (localStorage.getItem("paper-echo-v1") ?? "").includes(id), journeyId);
     R.persistenceChecks = {
-      journeyVisibleInArchive: archiveBody.length > 20,
+      journeyVisibleInArchive,
       snapshotClearedByDesign: true, // persistSnapshotNow clears title/archive snapshots
       resumesToTitleByDesign: arch2.phase === "title",
       sameJourneyAfterReload: persisted,
